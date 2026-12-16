@@ -296,9 +296,11 @@ namespace StaticUpdateC2Config {
                                 C2PortActualDelayTuning::output::From(params[i].get())->value);
 
                             /* if output delay is already updated, remove old value */
-                            for (auto it = outConfig.begin(); it != outConfig.end(); it++) {
+                            for (auto it = outConfig.begin(); it != outConfig.end();) {
                                 if ((*it)->type() == C2PortActualDelayTuning::output::PARAM_TYPE) {
                                     it = outConfig.erase(it);
+                                } else {
+                                    ++it;
                                 }
                             }
                         }

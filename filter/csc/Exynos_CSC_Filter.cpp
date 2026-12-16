@@ -18,6 +18,11 @@
 #include <thread>
 
 #include <system/graphics.h>
+#ifdef EXYNOS_PANFROST_HEVC_OUTPUT
+#include <hardware/gralloc.h>
+#include <C2Buffer.h>
+#include <climits>
+#endif
 #include "exynos_format.h"
 
 #include "Exynos_CSC_Filter.h"
@@ -465,3 +470,143 @@ void ExynosCSCFilter::applyConfig(std::shared_ptr<ExynosParams> params) {
     return;
 }
 
+#ifdef EXYNOS_PANFROST_HEVC_OUTPUT
+void ExynosPanfrostP010Filter::reportExtraBuffers(const std::shared_ptr<ExynosBuffer> &buffer,
+                                                 bool converting) {
+    auto params = std::static_pointer_cast<ExynosFilterParams>(buffer->mParams);
+    auto upstream = params ? params->getParam(ExynosParamIndex::EnabledFilterNumIndex,
+                                               TARGET_OWNER_COMPONENT) : nullptr;
+    if (upstream) {
+        auto count = std::static_pointer_cast<ExynosParam<ParamEnabledFilterNum>>(upstream->getBaseParam());
+        mUpstreamFilters = count->m.num;
+    }
+
+    // Keep the reservation until the component is reset, including a switch
+    // back to 8-bit, while already exported conversion buffers may be live.
+    mConversionActive |= converting;
+    if (!mConversionActive || (mReported && !upstream))
+        return;
+    if (!params) {
+        params = std::make_shared<ExynosFilterParams>();
+        buffer->mParams = params;
+    }
+
+    auto update = std::make_shared<ExynosFilterParam<ParamEnabledFilterNum>>();
+    auto count = std::static_pointer_cast<ExynosParam<ParamEnabledFilterNum>>(update->getBaseParam());
+    count->m.num = mUpstreamFilters + 1;
+    update->registTargetFilter(TARGET_OWNER_COMPONENT);
+    params->addParam(update);
+    mReported = true;
+}
+
+bool ExynosPanfrostP010Filter::doProcess(std::shared_ptr<ExynosBuffer> buffer) {
+    using Meta = vendor::graphics::ExynosGraphicBufferMeta;
+    if (!buffer)
+        return false;
+
+    // Do not change secure, synthetic, corrupt or ordinary 8-bit output.
+    if (mIsSecure)
+        return bypassBuffer(buffer);
+    if (buffer->type() != ExynosBuffer::GRAPHIC ||
+        (buffer->getFlags() & (ExynosBuffer::REPLICA | ExynosBuffer::CONFIGONLY)) ||
+        (buffer->mImageInfo.eFrameInfo & FrameInfo::CorruptedFrame) ||
+        !buffer->handle()) {
+        reportExtraBuffers(buffer, false);
+        return bypassBuffer(buffer);
+    }
+
+    const auto usage = Meta::get_usage(buffer->handle());
+    if ((usage & (uint64_t(GRALLOC_USAGE_PROTECTED) |
+                  uint64_t(vendor::graphics::ExynosGraphicBufferUsage::SECURE_CAMERA_RESERVED))) ||
+        !(usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+                   GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_FB)) ||
+        Meta::get_format(buffer->handle()) != HAL_PIXEL_FORMAT_EXYNOS_YCbCr_P010_M) {
+        reportExtraBuffers(buffer, false);
+        return bypassBuffer(buffer);
+    }
+    reportExtraBuffers(buffer, true);
+
+    // The component already drops corrupted frames. Never deliver the
+    // incompatible private texture to the display on a failed repack.
+    auto drop = [&]() {
+        ExynosLogE("[%s] Unable to repack HEVC P010_M for Panfrost", __FUNCTION__);
+        buffer->mImageInfo.eFrameInfo |= FrameInfo::CorruptedFrame;
+        return bypassBuffer(buffer);
+    };
+
+    const auto original = buffer->mImageInfo;
+    if (!original.nWidth || !original.nHeight ||
+        original.nWidth > INT_MAX - 31u || original.nHeight > INT_MAX ||
+        original.nFormat != HAL_PIXEL_FORMAT_EXYNOS_YCbCr_P010_M)
+        return drop();
+
+    GraphicBufferAttribute attr;
+    // Both P010 planes use two bytes per luma pixel. A 32-pixel
+    // allocation width alignment guarantees 64-byte row alignment.
+    // Keep the visible dimensions and crop on the exported buffer.
+    attr.mWidth = (original.nWidth + 31u) & ~31u;
+    attr.mHeight = original.nHeight;
+    attr.mFormat = HAL_PIXEL_FORMAT_YCBCR_P010;
+    attr.mUsage = buffer->usage() | C2MemoryUsage::CPU_WRITE;
+
+    AllocArg arg{};
+    arg.attr = attr;
+    arg.limit = (mAllocMode == AllocMode::PreferResources) ? MAX_ALLOC_BUFFER_NUM : 0;
+    arg.checkLimit = nullptr;
+    arg.allocCount = 0;
+    auto result = allocBuffer(arg);
+    if (!result || !*result)
+        return drop();
+    auto converted = *result;
+
+    ExynosBufferInfo input, output;
+    ExynosBufferInfo::reset(input);
+    ExynosBufferInfo::reset(output);
+
+    // Reuse the existing checked software CSC on the entire frame. Retain
+    // the original crop, timestamps, dataspace and HDR metadata on export.
+    auto prepare = [&](ExynosBufferInfo &info, const std::shared_ptr<ExynosBuffer> &obj,
+                       uint32_t format, int planeCount) {
+        if (!obj->handle() || Meta::get_format(obj->handle()) != format ||
+            Meta::get_num_image_fds(obj->handle()) != planeCount)
+            return false;
+        info.obj = obj;
+        info.stImageInfo = original;
+        info.stImageInfo.nFormat = format;
+        info.stImageInfo.nStride = Meta::get_stride(obj->handle());
+        if (format == HAL_PIXEL_FORMAT_YCBCR_P010 &&
+            (info.stImageInfo.nStride & 31u))
+            return false;
+        setCropInfo(info.stImageInfo.stCropInfo, 0, 0, original.nWidth, original.nHeight);
+        info.nPlane = planeCount;
+        for (int i = 0; i < planeCount; ++i) {
+            const int fd = Meta::get_fd(obj->handle(), i);
+            if (fd < 0)
+                return false;
+            info.nFD[i] = fd;
+        }
+        return true;
+    };
+    if (!prepare(input, buffer, HAL_PIXEL_FORMAT_EXYNOS_YCbCr_P010_M, 2) ||
+        !prepare(output, converted, HAL_PIXEL_FORMAT_YCBCR_P010, 1))
+        return drop();
+
+    ExynosCSC csc(mObjName, ExynosCSC::Type::SW);
+    if (!csc.process(input, output))
+        return drop();
+
+    auto srcMeta = buffer->metadata();
+    auto dstMeta = converted->metadata();
+    if (srcMeta && dstMeta) {
+        memcpy(dstMeta, srcMeta, sizeof(ExynosVideoMeta));
+        if (dstMeta->eType & VIDEO_INFO_TYPE_CHECK_PIXEL_FORMAT)
+            dstMeta->nPixelFormat = HAL_PIXEL_FORMAT_YCBCR_P010;
+    }
+    converted->mImageInfo = original;
+    converted->mImageInfo.nFormat = HAL_PIXEL_FORMAT_YCBCR_P010;
+    converted->mImageInfo.nStride = output.stImageInfo.nStride;
+    input.eDataInfo = DataInfo::UsedData;
+    output.eDataInfo = DataInfo::SingleData;
+    return processDone(input, output);
+}
+#endif
