@@ -61,6 +61,13 @@ ExynosC2FilterManager::FilterModuleInfoList listFilterInfo = {
         C2MemoryUsage(DEFAULT_DEC_MEMORY_USAGE),
     },
 #endif
+#ifdef EXYNOS_PANFROST_HEVC_OUTPUT
+    {   "panfrost-output",
+        &ExynosC2FilterManager::FilterModule::makeFilterModule<ExynosPanfrostP010Filter>,
+        DEFAULT_ALLOCATORSTORE_TYPE,
+        C2MemoryUsage(DEFAULT_DEC_MEMORY_USAGE),
+    },
+#endif
 };
 
 ExynosC2FilterManager::FilterModuleInfoList listSecureFilterInfo = {

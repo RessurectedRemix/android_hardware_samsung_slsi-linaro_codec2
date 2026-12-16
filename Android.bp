@@ -272,6 +272,11 @@ cc_library_shared {
     name: "libExynosC2HevcDec",
     defaults: ["libExynosC2_dec_defaults"],
 
+    cflags: select(soong_config_variable("arm_gralloc", "panfrost_linear_buffers"), {
+        true: ["-DEXYNOS_PANFROST_HEVC_OUTPUT"],
+        default: [],
+    }),
+
     srcs: [
         "c2component/hevc/Exynos_C2_HevcDecComponent.cpp",
         "filter/codec/hevc/Exynos_HevcDec_Filter.cpp",

@@ -108,4 +108,23 @@ private:
     std::shared_ptr<ExynosCSC> mCSC;  /* TODO : change to unique_ptr ? */
 };
 
+#ifdef EXYNOS_PANFROST_HEVC_OUTPUT
+// Final non-secure HEVC output stage; leave the regular CSC and HDR filters intact.
+class ExynosPanfrostP010Filter : public ExynosFilterBase {
+public:
+    ExynosPanfrostP010Filter(uint32_t id, bool isSecure)
+        : ExynosFilterBase(id, isSecure) {
+        mObjName = "ExynosPanfrostP010Filter";
+        mThreadPool->setObjName(mObjName);
+    }
+
+private:
+    bool doStart() override { return true; }
+    bool doStop() override { return true; }
+    bool doFlush() override { return true; }
+    bool doReset() override { return true; }
+    bool doProcess(std::shared_ptr<ExynosBuffer> buffer) override;
+};
+#endif
+
 #endif // EXYNOS_CSC_FILTER_H
